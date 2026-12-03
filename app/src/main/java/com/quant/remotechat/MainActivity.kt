@@ -42,9 +42,9 @@ class MainActivity : Activity() {
             }
         })
         page.addView(TextView(this).apply { text = "Other phone Tailscale address" })
-        peerAddress = EditText(this).apply { hint = "http://100.x.x.x:8765"; singleLine = true }
+        peerAddress = EditText(this).apply { hint = "http://100.x.x.x:8765"; setSingleLine(true) }
         page.addView(peerAddress)
-        peerToken = EditText(this).apply { hint = "Other phone server token"; singleLine = true }
+        peerToken = EditText(this).apply { hint = "Other phone server token"; setSingleLine(true) }
         page.addView(peerToken)
         page.addView(Button(this).apply {
             text = "Browse remote folders"
@@ -78,7 +78,7 @@ class MainActivity : Activity() {
         return stream.bufferedReader().use { it.readText() }
     }
 
-    private fun loadFiles() = thread {
+    private fun loadFiles(): Thread = thread {
         try {
             val encoded = java.net.URLEncoder.encode(currentPath, "UTF-8")
             val array = JSONObject(request("/api/list?path=$encoded")).getJSONArray("items")
