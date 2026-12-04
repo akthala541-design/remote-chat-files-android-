@@ -2,11 +2,14 @@ package com.quant.remotechat
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.widget.*
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.concurrent.thread
@@ -17,6 +20,7 @@ class MainActivity : Activity() {
     private lateinit var peerToken: EditText
     private lateinit var message: EditText
     private lateinit var results: LinearLayout
+    private lateinit var myTokenView: TextView
     private var currentPath = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -41,6 +45,24 @@ class MainActivity : Activity() {
                 Toast.makeText(this@MainActivity, "Server starting on port 8765", Toast.LENGTH_LONG).show()
             }
         })
+        page.addView(TextView(this).apply {
+            text = "My server token (share only with your other phone)"
+            textSize = 16f
+        })
+        myTokenView = TextView(this).apply {
+            text = "Press Show my token after starting the server."
+            textSize = 14f
+            setPadding(8, 8, 8, 8)
+        }
+        page.addView(myTokenView)
+        page.addView(Button(this).apply {
+            text = "Show my server token"
+            setOnClickListener { showMyToken(false) }
+        })
+        page.addView(Button(this).apply {
+            text = "Copy my server token"
+            setOnClickListener { showMyToken(true) }
+        })
         page.addView(TextView(this).apply { text = "Other phone Tailscale address" })
         peerAddress = EditText(this).apply { hint = "http://100.x.x.x:8765"; setSingleLine(true) }
         page.addView(peerAddress)
@@ -60,6 +82,26 @@ class MainActivity : Activity() {
         page.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(page)
         addText("Start the server on both phones. Connect using the other phone's Tailscale IP and token.")
+    }
+
+    private fun showMyToken(copy: Boolean) {
+        val tokenFile = File(filesDir, "peer.token")
+        if (!tokenFile.exists()) {
+            myTokenView.text = "Server token is not ready. Press Start my server first, then try again."
+            Toast.makeText(this, "Start the server first", Toast.LENGTH_LONG).show()
+            return
+        }
+        val token = tokenFile.readText().trim()
+        if (token.isEmpty()) {
+            myTokenView.text = "Token is empty. Restart the server and try again."
+            return
+        }
+        myTokenView.text = token
+        if (copy) {
+            val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("My server token", token))
+            Toast.makeText(this, "Server token copied", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun request(path: String, method: String = "GET", body: String? = null): String {
