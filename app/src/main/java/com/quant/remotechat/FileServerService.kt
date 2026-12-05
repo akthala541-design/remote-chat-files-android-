@@ -2,13 +2,15 @@ package com.quant.remotechat
 
 import android.app.*
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import androidx.documentfile.provider.DocumentFile
 import fi.iki.elonen.NanoHTTPD
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
+import java.io.FileInputStream
 import java.util.UUID
 
 class FileServerService : Service() {
@@ -25,16 +27,15 @@ class FileServerService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (server == null) {
-            val shared = File(getExternalFilesDir(null), "Shared").apply { mkdirs() }
             val tokenFile = File(filesDir, "peer.token")
-            val token = if (tokenFile.exists()) tokenFile.readText()
+            val token = if (tokenFile.exists()) tokenFile.readText().trim()
                 else UUID.randomUUID().toString().also { tokenFile.writeText(it) }
-            server = PeerServer(shared, File(filesDir, "chat.jsonl"), token)
+            val tree = getSharedPreferences("remote_chat", MODE_PRIVATE).getString("shared_tree", null)
+            server = PeerServer(this, tree?.let { Uri.parse(it) }, File(filesDir, "chat.jsonl"), token)
             server!!.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
         }
         val notification = if (Build.VERSION.SDK_INT >= 26) {
-            Notification.Builder(this, "peer_server")
-                .setContentTitle("Remote Chat & Files")
+            Notification.Builder(this, "peer_server").setContentTitle("Remote Chat & Files")
                 .setContentText("Server running on port 8765")
                 .setSmallIcon(android.R.drawable.stat_sys_upload_done).build()
         } else {
@@ -47,16 +48,13 @@ class FileServerService : Service() {
         return START_STICKY
     }
 
-    override fun onDestroy() {
-        server?.stop()
-        server = null
-        super.onDestroy()
-    }
+    override fun onDestroy() { server?.stop(); server = null; super.onDestroy() }
     override fun onBind(intent: Intent?): IBinder? = null
 }
 
 private class PeerServer(
-    private val root: File,
+    private val service: FileServerService,
+    private val treeUri: Uri?,
     private val chatFile: File,
     private val token: String
 ) : NanoHTTPD(8765) {
@@ -68,12 +66,13 @@ private class PeerServer(
         return try {
             when {
                 session.uri == "/api/list" -> {
-                    val folder = safe(session.parameters["path"]?.firstOrNull().orEmpty())
+                    val folder = resolve(session.parameters["path"]?.firstOrNull().orEmpty())
                     require(folder.isDirectory) { "Folder not found" }
                     val items = JSONArray()
-                    folder.listFiles()?.sortedBy { it.name.lowercase() }?.forEach {
-                        items.put(JSONObject().put("name", it.name)
-                            .put("directory", it.isDirectory).put("size", it.length()))
+                    folder.listFiles().sortedBy { it.name?.lowercase() }.forEach { file ->
+                        items.put(JSONObject().put("name", file.name ?: "")
+                            .put("directory", file.isDirectory).put("size", file.length())
+                            .put("mimeType", file.type ?: ""))
                     }
                     json(JSONObject().put("items", items))
                 }
@@ -92,29 +91,41 @@ private class PeerServer(
                     json(item)
                 }
                 session.uri == "/api/download" -> {
-                    val file = safe(session.parameters["path"]?.firstOrNull().orEmpty())
+                    val file = resolve(session.parameters["path"]?.firstOrNull().orEmpty())
                     require(file.isFile) { "File not found" }
-                    newChunkedResponse(Response.Status.OK, "application/octet-stream", file.inputStream())
+                    val input = service.contentResolver.openInputStream(file.uri) ?: error("Cannot read file")
+                    newChunkedResponse(Response.Status.OK, file.type ?: "application/octet-stream", input)
                 }
                 session.uri == "/api/upload" && session.method == Method.POST -> {
+                    val path = session.parameters["path"]?.firstOrNull().orEmpty()
                     val name = File(session.parameters["name"]?.firstOrNull() ?: "upload.bin").name
-                    val dest = safe(name)
-                    FileOutputStream(dest).use { session.inputStream.copyTo(it) }
+                    val folder = resolve(path)
+                    require(folder.isDirectory) { "Folder not found" }
+                    val temp = HashMap<String, String>()
+                    session.parseBody(temp)
+                    val tempPath = temp["postData"] ?: error("Upload body missing")
+                    val mime = session.headers["content-type"]?.substringBefore(';') ?: "application/octet-stream"
+                    val target = folder.createFile(mime, name) ?: error("Cannot create file")
+                    service.contentResolver.openOutputStream(target.uri, "w")!!.use { out ->
+                        FileInputStream(tempPath).use { it.copyTo(out) }
+                    }
+                    File(tempPath).delete()
                     json(JSONObject().put("ok", true).put("name", name))
                 }
                 session.uri == "/api/mkdir" && session.method == Method.POST -> {
-                    val f = safe(JSONObject(readBody(session)).getString("path"))
-                    json(JSONObject().put("ok", f.mkdirs() || f.isDirectory))
+                    val b = JSONObject(readBody(session))
+                    val parent = resolve(b.optString("parent", ""))
+                    val name = File(b.getString("name")).name
+                    json(JSONObject().put("ok", parent.createDirectory(name) != null))
                 }
                 session.uri == "/api/rename" && session.method == Method.POST -> {
                     val b = JSONObject(readBody(session))
-                    val f = safe(b.getString("path"))
-                    val newName = File(b.getString("name")).name
-                    json(JSONObject().put("ok", f.renameTo(File(f.parentFile, newName))))
+                    val file = resolve(b.getString("path"))
+                    json(JSONObject().put("ok", file.renameTo(File(b.getString("name")).name)))
                 }
                 session.uri == "/api/delete" && session.method == Method.POST -> {
-                    val f = safe(JSONObject(readBody(session)).getString("path"))
-                    json(JSONObject().put("ok", f.deleteRecursively()))
+                    val file = resolve(JSONObject(readBody(session)).getString("path"))
+                    json(JSONObject().put("ok", file.delete()))
                 }
                 else -> json(JSONObject().put("error", "Not found"), Response.Status.NOT_FOUND)
             }
@@ -123,19 +134,21 @@ private class PeerServer(
         }
     }
 
-    private fun safe(relative: String): File {
-        val base = root.canonicalFile
-        val target = File(base, relative).canonicalFile
-        require(target.path == base.path || target.path.startsWith(base.path + File.separator)) {
-            "Invalid path"
+    private fun resolve(relative: String): DocumentFile {
+        val uri = treeUri ?: error("Choose a shared folder in the app, then restart the server")
+        var current = DocumentFile.fromTreeUri(service, uri) ?: error("Shared folder permission unavailable")
+        if (relative.isBlank()) return current
+        for (part in relative.split('/')) {
+            require(part.isNotBlank() && part != "." && part != "..") { "Invalid path" }
+            current = current.findFile(part) ?: error("Path not found: $part")
         }
-        return target
+        return current
     }
 
     private fun readBody(session: IHTTPSession): String {
-        val length = session.headers["content-length"]?.toIntOrNull() ?: 0
-        require(length in 1..65536) { "Invalid request size" }
-        return session.inputStream.bufferedReader().readText()
+        val temp = HashMap<String, String>()
+        session.parseBody(temp)
+        return temp["postData"] ?: error("Request body missing")
     }
 
     private fun json(data: JSONObject, status: Response.IStatus = Response.Status.OK): Response =
