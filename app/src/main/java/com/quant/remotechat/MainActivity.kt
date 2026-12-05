@@ -45,6 +45,17 @@ class MainActivity : Activity() {
                 Toast.makeText(this@MainActivity, "Server starting on port 8765", Toast.LENGTH_LONG).show()
             }
         })
+        page.addView(Button(this).apply {
+            text = "Stop my server"
+            setOnClickListener {
+                val stopped = stopService(Intent(this@MainActivity, FileServerService::class.java))
+                Toast.makeText(
+                    this@MainActivity,
+                    if (stopped) "Server stopped" else "Server was not running",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        })
         page.addView(TextView(this).apply {
             text = "My server token (share only with your other phone)"
             textSize = 16f
